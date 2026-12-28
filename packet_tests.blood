@@ -1,0 +1,42 @@
+namespace mysql
+
+test "lenenc integers round-trip across all width boundaries" {
+    let values: [u64; 10] = [0u64, 1u64, 250u64, 251u64, 65_535u64, 65_536u64, 16_777_215u64, 16_777_216u64, 1_000_000_000u64, std.u64.MAX]
+    for v in values {
+        let b = std.bytes.Bytes.new()
+        write_lenenc_int(mut b, v)
+        let raw = b.view_of()
+        let pos: u64 = 0
+        let got = read_lenenc_int(raw, mut pos)?
+        assert got == v
+        assert pos == raw.len()
+    }
+}
+
+test "lenenc bytes distinguish empty and NULL" {
+    let b = std.bytes.Bytes.new()
+    write_lenenc_bytes(mut b, [])
+    write_lenenc_bytes(mut b, [0u8, 1u8, 255u8])
+    b.push_byte(NULL_COLUMN)
+    write_lenenc_str(mut b, "héllo")
+    let raw = b.view_of()
+    let pos: u64 = 0
+    let .Some(empty) = read_lenenc_bytes(raw, mut pos)? else { assert false; return }
+    assert empty.is_empty()
+    let .Some(bs) = read_lenenc_bytes(raw, mut pos)? else { assert false; return }
+    assert bs.len() == 3u64 && bs[0] == 0u8 && bs[1] == 1u8 && bs[2] == 255u8
+    let null = read_lenenc_bytes(raw, mut pos)?
+    assert null is .None
+    assert read_lenenc_str(raw, mut pos)? == .Some("héllo")
+    assert pos == raw.len()
+}
+
+test "reader rejects truncated fields" {
+    let raw: [u8] = [0xfd, 0x01, 0x02]
+    let pos: u64 = 0
+    let r: Result<u64, Error> = try { .Ok(read_lenenc_int(raw, mut pos)?) } catch { err => .Err(err) }
+    assert r is .Err(.Protocol(.UnexpectedEof))
+    let p2: u64 = 0
+    let r2: Result<Vec<u8>, Error> = try { .Ok(read_nul_bytes([1u8, 2u8], mut p2)?) } catch { err => .Err(err) }
+    assert r2 is .Err(.Protocol(.UnexpectedEof))
+}

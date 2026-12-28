@@ -1,0 +1,25 @@
+namespace mysql
+
+test "from_url parses credentials, database, and TLS options" {
+    let c = Config.from_url("mysql://ana:p%40ss@db.example.com:3307/shop?tls=verify-full&connect_timeout_ms=2500")?
+    assert c.host == "db.example.com"
+    assert c.port == 3307u16
+    assert c.username == "ana"
+    assert c.password == "p@ss"
+    assert c.database == "shop"
+    assert c.tls is .VerifyFull
+    assert c.connect_timeout_ms == 2500u64
+    assert !std.text.show(c).contains("p@ss")
+    assert std.text.show(c).contains("<REDACTED>")
+}
+
+test "from_url defaults and rejects bad input" {
+    let c = Config.from_url("mysql://root@localhost")?
+    assert c.port == 3306u16
+    assert c.database == ""
+    assert c.tls is .Disable
+    let e1: Result<Config, Error> = try { .Ok(Config.from_url("postgres://x/y")?) } catch { err => .Err(err) }
+    assert e1 is .Err(.Config(_))
+    let e2: Result<Config, Error> = try { .Ok(Config.from_url("mysql://root@localhost/db?bogus=1")?) } catch { err => .Err(err) }
+    assert e2 is .Err(.Config(_))
+}

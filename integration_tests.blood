@@ -1,0 +1,173 @@
+/// Live-server tests. They run only when `MYSQL_TEST_PORT` is set; otherwise they pass without
+/// touching the network. See README.md for a local Docker lab.
+namespace mysql
+
+priv fn env_or(name: str, otherwise: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => otherwise.clone(),
+    }
+}
+
+priv fn parse_port_or_none(name: str) -> Option<u16> needs { std.sys.Env } {
+    let s = match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let n = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if n == 0u64 || n > 65535u64 { return .None }
+    .Some(n.to_u16())
+}
+
+priv fn test_config() -> Option<Config> needs { std.sys.Env } {
+    let port = match parse_port_or_none("MYSQL_TEST_PORT") {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    .Some(Config {
+        host: env_or("MYSQL_TEST_HOST", "127.0.0.1"),
+        port,
+        username: env_or("MYSQL_TEST_USER", "root"),
+        password: env_or("MYSQL_TEST_PASSWORD", ""),
+        database: env_or("MYSQL_TEST_DATABASE", "shop"),
+        tls: .Disable,
+    })
+}
+
+test "integration: connect, typed rows, params, errors and transactions" {
+    provide { std.sys.Host } {
+        let cfg = match test_config() {
+            .Some(c) => c,
+            .None => return,
+        }
+        let c = Client.connect(cfg)?
+        defer c.close()
+        assert c.server_version().len() > 0u64
+        assert c.connection_id() > 0u32
+        c.ping()?
+
+        let _ = c.exec("DROP TABLE IF EXISTS blood_mysql_it")?
+        let _ = c.exec("CREATE TABLE blood_mysql_it (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(100), n BIGINT, b BLOB, d DECIMAL(10,2), f DOUBLE, flag TINYINT(1))")?
+        let affected = c.exec_params(
+            "INSERT INTO blood_mysql_it (name, n, b, d, f, flag) VALUES (?, ?, ?, ?, ?, ?)",
+            [.Text("héllo ? ' \" x"), .Int(-42i64), .Bytes([0u8, 1u8, 255u8]), .Text("12.30"), .Float(3.5f64), .Bool(true)],
+        )?
+        assert affected == 1u64
+        let id = c.last_insert_id()
+        assert id == 1u64
+
+        let r = c.query_params(
+            "SELECT id, name, n, b, d, f, flag FROM blood_mysql_it WHERE id = ?",
+            [.Uint(id)],
+        )?
+        assert r.sets.len() == 1u64
+        let row = r.sets[0].rows[0]
+        assert row.values[0].as_u64() == .Some(1u64)
+        assert row.values[1].as_str() == .Some("héllo ? ' \" x")
+        assert row.values[2].as_i64() == .Some(-42i64)
+        assert row.values[3] is .Bytes(_)
+        assert row.values[4].as_str() == .Some("12.30")
+        assert row.values[5].as_f64() == .Some(3.5f64)
+        assert row.values[6].as_i64() == .Some(1i64)
+
+        // Placeholders in strings, identifiers and comments stay untouched.
+        let q = c.query_params(
+            "SELECT '?' AS a, /* ? */ ? AS b, ? AS c -- ?\n",
+            [.Text("x"), .Null],
+        )?
+        let qr = q.sets[0].rows[0]
+        assert qr.values[0].as_str() == .Some("?")
+        assert qr.values[1].as_str() == .Some("x")
+        assert qr.values[2] is .Null
+
+        // A server error leaves the session synchronized and usable.
+        let bad: Result<QueryResult, Error> = try {
+            .Ok(c.query("SELECT * FROM blood_mysql_missing_table")?)
+        } catch { err => .Err(err) }
+        match bad {
+            .Err(.Server(e)) => {
+                assert e.code == 1146u16
+                assert e.sqlstate == "42S02"
+                assert e.is_no_such_table()
+            }
+            _ => assert false,
+        }
+        assert !c.is_closed()
+        c.ping()?
+
+        c.begin()?
+        let _ = c.exec_params("INSERT INTO blood_mysql_it (name) VALUES (?)", [.Text("rolled back")])?
+        c.rollback()?
+        let after_rb = c.query_params("SELECT COUNT(*) FROM blood_mysql_it WHERE name = ?", [.Text("rolled back")])?
+        assert after_rb.sets[0].rows[0].values[0].as_i64() == .Some(0i64)
+        c.begin()?
+        let _ = c.exec_params("INSERT INTO blood_mysql_it (name) VALUES (?)", [.Text("kept")])?
+        c.commit()?
+        let after_c = c.query_params("SELECT COUNT(*) FROM blood_mysql_it WHERE name = ?", [.Text("kept")])?
+        assert after_c.sets[0].rows[0].values[0].as_i64() == .Some(1i64)
+        let _ = c.exec("DROP TABLE IF EXISTS blood_mysql_it")?
+    }
+}
+
+test "integration: TLS 1.3 with explicit CA roots" {
+    provide { std.sys.Host } {
+        let port = match parse_port_or_none("MYSQL_TEST_TLS_PORT") {
+            .Some(p) => p,
+            .None => return,
+        }
+        let ca_path = match std.sys.Env.var("MYSQL_TEST_CA") {
+            .Some(p) => p,
+            .None => return,
+        }
+        let pem = std.sys.Fs.read(ca_path)?
+        let roots: tls.TrustStore = try { tls.TrustStore.from_pem(pem)? } catch {
+            _ => fail Error.Tls("invalid CA PEM")
+        }
+        let cfg = Config {
+            host: env_or("MYSQL_TEST_TLS_HOST", "localhost"),
+            port,
+            username: env_or("MYSQL_TEST_TLS_USER", "reader"),
+            password: env_or("MYSQL_TEST_TLS_PASSWORD", "labpass"),
+            database: env_or("MYSQL_TEST_TLS_DATABASE", "shop"),
+            tls: .VerifyFull,
+        }
+        let c = Client.connect_with_roots(cfg, move roots)?
+        defer c.close()
+        assert c.using_tls()
+        let s = c.query("SHOW SESSION STATUS LIKE 'Ssl_version'")?
+        assert s.sets[0].rows[0].values[1].as_str() == .Some("TLSv1.3")
+        c.ping()?
+    }
+}
+
+test "integration: multiple result sets from a stored procedure" {
+    provide { std.sys.Host } {
+        let proc = match parse_port_or_none("MYSQL_TEST_PROC_PORT") {
+            .Some(p) => p,
+            .None => return,
+        }
+        let cfg = Config {
+            host: env_or("MYSQL_TEST_PROC_HOST", "127.0.0.1"),
+            port: proc,
+            username: env_or("MYSQL_TEST_PROC_USER", "root"),
+            password: env_or("MYSQL_TEST_PROC_PASSWORD", ""),
+            database: env_or("MYSQL_TEST_PROC_DATABASE", "shop"),
+            tls: .Disable,
+        }
+        let c = Client.connect(cfg)?
+        defer c.close()
+        let _ = c.exec("DROP PROCEDURE IF EXISTS blood_mysql_two_sets")?
+        let _ = c.exec("CREATE PROCEDURE blood_mysql_two_sets() BEGIN SELECT 11 AS a; SELECT 22 AS b, 33 AS c; END")?
+        let r = c.query("CALL blood_mysql_two_sets()")?
+        assert r.sets.len() == 2u64
+        assert r.sets[0].columns[0].name == "a"
+        assert r.sets[0].rows[0].values[0].as_i64() == .Some(11i64)
+        assert r.sets[1].columns[1].name == "c"
+        assert r.sets[1].rows[0].values[1].as_i64() == .Some(33i64)
+        c.ping()?
+        let _ = c.exec("DROP PROCEDURE IF EXISTS blood_mysql_two_sets")?
+    }
+}

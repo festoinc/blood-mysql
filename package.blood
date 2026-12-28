@@ -1,0 +1,17 @@
+/// Pure-Blood MySQL client (`namespace mysql`).
+///
+/// Wire protocol v10 over TCP with optional TLS 1.3, MySQL native and SHA-2 authentication,
+/// text-protocol queries with client-side bound parameters, typed results and transactions.
+/// Zero C FFI and zero `unsafe`.
+///
+/// Blood's cryptography and TLS are early pre-alpha and unaudited. Do not use in production.
+Package {
+    name: "mysql"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

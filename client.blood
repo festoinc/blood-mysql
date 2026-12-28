@@ -1,0 +1,987 @@
+/// Linear MySQL client connection (`Client`).
+namespace mysql
+
+priv const CLIENT_READ_CHUNK: u64 = 16_384u64
+
+// Client capability flags.
+priv const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001u32
+priv const CLIENT_FOUND_ROWS: u32 = 0x0000_0002u32
+priv const CLIENT_LONG_FLAG: u32 = 0x0000_0004u32
+priv const CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008u32
+priv const CLIENT_PROTOCOL_41: u32 = 0x0000_0200u32
+priv const CLIENT_SSL: u32 = 0x0000_0800u32
+priv const CLIENT_TRANSACTIONS: u32 = 0x0000_2000u32
+priv const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000u32
+priv const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000u32
+priv const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000u32
+priv const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 0x0020_0000u32
+
+// Server status flags.
+pub const SERVER_STATUS_IN_TRANS: u16 = 0x0001u16
+pub const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002u16
+pub const SERVER_MORE_RESULTS_EXISTS: u16 = 0x0008u16
+pub const SERVER_STATUS_NO_BACKSLASH_ESCAPES: u16 = 0x0200u16
+
+// Commands.
+priv const COM_QUIT: u8 = 0x01u8
+priv const COM_INIT_DB: u8 = 0x02u8
+priv const COM_QUERY: u8 = 0x03u8
+priv const COM_PING: u8 = 0x0eu8
+
+/// Bound parameter for [[Client.exec_params]] and [[Client.query_params]].
+@derive(Eq, Show)
+pub enum Param {
+    Null,
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Bool(bool),
+    Text(str),
+    Bytes(Vec<u8>),
+}
+
+/// Linear MySQL client connection. Must be closed with [[Client.close]].
+pub linear struct Client {
+    priv transport: Transport,
+    priv rx: std.bytes.Bytes,
+    priv rx_pos: u64,
+    priv seq: u8,
+    priv max_packet_bytes: u64,
+    priv read_timeout_ms: u64,
+    priv write_timeout_ms: u64,
+    priv closed: bool,
+    priv using_tls: bool,
+    priv connected: bool,
+    priv server_version: str,
+    priv connection_id: u32,
+    priv capabilities: u32,
+    priv auth_plugin: str,
+    priv server_status: u16,
+    priv warnings: u16,
+    priv affected_rows: u64,
+    priv last_insert_id: u64,
+}
+
+pub fn Client.is_closed(c: Client) -> bool { c.closed }
+pub fn Client.using_tls(c: Client) -> bool { c.using_tls }
+pub fn Client.server_version(c: Client) -> str { c.server_version.clone() }
+pub fn Client.connection_id(c: Client) -> u32 { c.connection_id }
+pub fn Client.server_status(c: Client) -> u16 { c.server_status }
+pub fn Client.warnings(c: Client) -> u16 { c.warnings }
+pub fn Client.affected_rows(c: Client) -> u64 { c.affected_rows }
+pub fn Client.last_insert_id(c: Client) -> u64 { c.last_insert_id }
+pub fn Client.auth_plugin(c: Client) -> str { c.auth_plugin.clone() }
+
+/// Closes the connection, sending `COM_QUIT` best-effort first.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let failed = c.closed
+    if !c.closed && c.connected {
+        c.seq = 0u8
+        let d = compute_deadline_ns(1_000u64)
+        let res: Result<(), Error> = try {
+            client_write_packet(mut c, [COM_QUIT], d)?
+            .Ok(())
+        } catch { err => .Err(err) }
+        let _ = res
+    }
+    let Client { transport, closed: was_closed, .. } = move c
+    let flag = failed || was_closed
+    transport_close(move transport, flag)
+}
+
+priv fn make_client(move tr: Transport, config: Config, tls_active: bool) -> Client {
+    Client {
+        transport: tr,
+        rx: std.bytes.Bytes.with_capacity(8192u64),
+        rx_pos: 0u64,
+        seq: 0u8,
+        max_packet_bytes: config.max_packet_bytes,
+        read_timeout_ms: config.read_timeout_ms,
+        write_timeout_ms: config.write_timeout_ms,
+        closed: false,
+        using_tls: tls_active,
+        connected: false,
+        server_version: "",
+        connection_id: 0u32,
+        capabilities: 0u32,
+        auth_plugin: "",
+        server_status: 0u16,
+        warnings: 0u16,
+        affected_rows: 0u64,
+        last_insert_id: 0u64,
+    }
+}
+
+priv fn client_compact_rx(mut c: Client) {
+    if c.rx_pos == 0u64 { return }
+    if c.rx_pos >= c.rx.len() {
+        c.rx.clear()
+    } else {
+        c.rx.consume(c.rx_pos)
+    }
+    c.rx_pos = 0u64
+}
+
+priv fn client_read_more(mut c: Client, deadline_ns: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_compact_rx(mut c)
+    let got = try {
+        transport_read_some(mut c.transport, mut c.rx, CLIENT_READ_CHUNK, deadline_ns)?
+    } catch {
+        err => {
+            c.closed = true
+            fail err
+        }
+    }
+    if got == 0u64 {
+        c.closed = true
+        fail Error.Protocol(.UnexpectedEof)
+    }
+}
+
+priv fn client_take_exact(mut c: Client, n: u64, deadline_ns: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if n == 0u64 { return [] }
+    while c.rx.len() - c.rx_pos < n {
+        client_read_more(mut c, deadline_ns)?
+    }
+    let raw = c.rx.view_of()
+    let out = copy_bytes(raw[c.rx_pos..(c.rx_pos + n)])
+    c.rx_pos += n
+    out
+}
+
+priv fn client_send_bytes(mut c: Client, data: [u8], deadline_ns: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if data.len() == 0u64 { return }
+    try {
+        transport_write_all(mut c.transport, data, deadline_ns)?
+    } catch {
+        err => {
+            c.closed = true
+            fail err
+        }
+    }
+}
+
+priv fn client_write_packet(mut c: Client, payload: [u8], deadline_ns: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let total = payload.len()
+    let off: u64 = 0u64
+    while true {
+        let remain = total - off
+        let n = std.num.min<u64>(remain, MAX_FRAGMENT)
+        let hdr: [u8; 4] = [
+            (n & 0xffu64).to_u8(),
+            ((n >> 8u64) & 0xffu64).to_u8(),
+            ((n >> 16u64) & 0xffu64).to_u8(),
+            c.seq,
+        ]
+        c.seq = c.seq.wrapping_add(1u8)
+        client_send_bytes(mut c, hdr, deadline_ns)?
+        if n > 0u64 {
+            client_send_bytes(mut c, payload[off..(off + n)], deadline_ns)?
+        }
+        off += n
+        if n < MAX_FRAGMENT { break }
+        if off == total {
+            let end_hdr: [u8; 4] = [0u8, 0u8, 0u8, c.seq]
+            c.seq = c.seq.wrapping_add(1u8)
+            client_send_bytes(mut c, end_hdr, deadline_ns)?
+            break
+        }
+    }
+}
+
+priv fn client_read_packet(mut c: Client, deadline_ns: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    while true {
+        let hdr = client_take_exact(mut c, 4u64, deadline_ns)?
+        let n: u64 = hdr[0].to_u64() | (hdr[1].to_u64() << 8u64) | (hdr[2].to_u64() << 16u64)
+        let seq = hdr[3]
+        if seq != c.seq {
+            c.closed = true
+            fail Error.Protocol(.SequenceMismatch)
+        }
+        c.seq = seq.wrapping_add(1u8)
+        if out.len() + n > c.max_packet_bytes {
+            c.closed = true
+            fail Error.Protocol(.PacketTooLarge)
+        }
+        if n > 0u64 {
+            let body = client_take_exact(mut c, n, deadline_ns)?
+            out.push_bytes(body)
+        }
+        if n < MAX_FRAGMENT { break }
+    }
+    out.into_vec()
+}
+
+// ---- handshake and authentication
+
+priv struct HandshakeInfo {
+    server_version: str,
+    connection_id: u32,
+    capabilities: u32,
+    charset: u8,
+    status: u16,
+    salt: Vec<u8>,
+    auth_plugin: str,
+}
+
+priv fn parse_handshake(payload: [u8]) -> HandshakeInfo fails { Error } {
+    let pos: u64 = 0u64
+    let proto = read_u8(payload, mut pos)?
+    if proto != 10u8 { fail Error.Protocol(.InvalidHandshake) }
+    let version = read_nul_str(payload, mut pos)?
+    let connection_id = read_u32_le(payload, mut pos)?
+    let salt1 = read_rest_span(payload, mut pos, 8u64)?
+    if payload.len() - pos < 1u64 { fail Error.Protocol(.InvalidHandshake) }
+    pos += 1u64
+    let cap_lo = read_u16_le(payload, mut pos)?
+    if payload.len() - pos < 5u64 { fail Error.Protocol(.InvalidHandshake) }
+    let charset = read_u8(payload, mut pos)?
+    let status = read_u16_le(payload, mut pos)?
+    let cap_hi = read_u16_le(payload, mut pos)?
+    let caps = cap_lo.to_u32() | (cap_hi.to_u32() << 16u32)
+    let auth_len = if payload.len() - pos >= 1u64 { read_u8(payload, mut pos)? } else { 0u8 }
+    // 10 reserved bytes.
+    if payload.len() - pos >= 10u64 {
+        pos += 10u64
+    } else {
+        pos = payload.len()
+    }
+    let mut_salt = std.bytes.Bytes.with_capacity(20u64)
+    mut_salt.push_bytes(salt1)
+    let want_part2: u64 = if auth_len > 8u8 { auth_len.to_u64() - 8u64 } else { 13u64 }
+    let part2_avail = payload.len() - pos
+    let take2 = std.num.min<u64>(std.num.min<u64>(want_part2, part2_avail), 13u64)
+    if take2 > 0u64 {
+        let raw2 = payload[pos..(pos + take2)]
+        let mut_len = take2
+        while mut_len > 0u64 && raw2[mut_len - 1u64] == 0u8 { mut_len -= 1u64 }
+        mut_salt.push_bytes(raw2[0..mut_len])
+        pos += take2
+    }
+    let plugin: str = if (caps & CLIENT_PLUGIN_AUTH) != 0u32 && pos < payload.len() {
+        let p = read_nul_str(payload, mut pos)?
+        if p.len() == 0u64 { "mysql_native_password" } else { p }
+    } else {
+        "mysql_native_password"
+    }
+    let salt_all = mut_salt.into_vec()
+    let salt_n = std.num.min<u64>(20u64, salt_all.len())
+    HandshakeInfo {
+        server_version: version,
+        connection_id,
+        capabilities: caps,
+        charset,
+        status,
+        salt: salt_all.slice(0u64, salt_n),
+        auth_plugin: plugin,
+    }
+}
+
+priv fn read_rest_span(payload: [u8], mut pos: u64, n: u64) -> Vec<u8> fails { Error } {
+    if n > payload.len() || pos > payload.len() - n { fail Error.Protocol(.UnexpectedEof) }
+    let out = copy_bytes(payload[pos..(pos + n)])
+    pos += n
+    out
+}
+
+@derive(Copy)
+priv struct OkInfo {
+    affected_rows: u64,
+    last_insert_id: u64,
+    status: u16,
+    warnings: u16,
+}
+
+priv fn parse_ok(payload: [u8]) -> OkInfo fails { Error } {
+    if payload.len() == 0u64 { fail Error.Protocol(.InvalidPacket) }
+    let pos: u64 = 1u64
+    let affected_rows = read_lenenc_int(payload, mut pos)?
+    let last_insert_id = read_lenenc_int(payload, mut pos)?
+    let status = read_u16_le(payload, mut pos)?
+    let warnings = read_u16_le(payload, mut pos)?
+    OkInfo { affected_rows, last_insert_id, status, warnings }
+}
+
+priv fn parse_eof(payload: [u8]) -> OkInfo fails { Error } {
+    if payload.len() < 5u64 { fail Error.Protocol(.InvalidPacket) }
+    let pos: u64 = 1u64
+    let warnings = read_u16_le(payload, mut pos)?
+    let status = read_u16_le(payload, mut pos)?
+    OkInfo { affected_rows: 0u64, last_insert_id: 0u64, status, warnings }
+}
+
+priv fn lossy_str(bs: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(bs.len())
+    b.push_bytes(bs)
+    b.into_str_lossy()
+}
+
+priv fn parse_error(payload: [u8]) -> ServerError fails { Error } {
+    if payload.len() < 3u64 { fail Error.Protocol(.InvalidPacket) }
+    let pos: u64 = 1u64
+    let code = read_u16_le(payload, mut pos)?
+    let sqlstate: str = ""
+    if payload.len() - pos >= 6u64 && payload[pos] == '#' {
+        pos += 1u64
+        let state = copy_bytes(payload[pos..(pos + 5u64)])
+        let state_bs: [u8] = state
+        sqlstate = std.bytes.to_str(state_bs) ?? ""
+        pos += 5u64
+    }
+    let message = lossy_str(payload[pos..payload.len()])
+    ServerError { code, sqlstate, message }
+}
+
+priv fn parse_server_error(payload: [u8]) fails { Error } {
+    fail Error.Server(parse_error(payload)?)
+}
+
+priv fn client_apply_ok(mut c: Client, ok: OkInfo) {
+    c.affected_rows = ok.affected_rows
+    c.last_insert_id = ok.last_insert_id
+    c.server_status = ok.status
+    c.warnings = ok.warnings
+}
+
+priv fn auth_response_for(plugin: str, password: str, salt: [u8], using_tls: bool) -> Vec<u8> fails { Error } {
+    if password.len() == 0u64 { return [] }
+    if plugin == "mysql_native_password" {
+        return native_password_response(password, salt)
+    }
+    if plugin == "caching_sha2_password" {
+        return caching_sha2_response(password, salt)
+    }
+    if plugin == "sha256_password" {
+        if using_tls {
+            let pbs: [u8] = password
+            let out = std.bytes.Bytes.with_capacity(pbs.len() + 1u64)
+            out.push_bytes(pbs)
+            out.push_byte(0u8)
+            return out.into_vec()
+        }
+        return [0x01u8]
+    }
+    if plugin == "mysql_clear_password" {
+        if !using_tls { fail Error.Auth("mysql_clear_password requires TLS") }
+        let pbs: [u8] = password
+        let out = std.bytes.Bytes.with_capacity(pbs.len() + 1u64)
+        out.push_bytes(pbs)
+        out.push_byte(0u8)
+        return out.into_vec()
+    }
+    fail Error.Auth("unsupported authentication plugin: ${plugin}")
+}
+
+priv fn build_handshake_response(caps: u32, config: Config, auth: [u8], plugin: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64 + config.username.len() + auth.len() + config.database.len() + plugin.len())
+    out.push_u32_le(caps)
+    let max_pkt: u64 = std.num.min<u64>(config.max_packet_bytes, 0xffff_ffffu64)
+    out.push_u32_le(max_pkt.to_u32())
+    out.push_byte(config.charset)
+    for _ in 0..23 { out.push_byte(0u8) }
+    write_nul_str(mut out, config.username)
+    if (caps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0u32 {
+        write_lenenc_bytes(mut out, auth)
+    } else if (caps & CLIENT_SECURE_CONNECTION) != 0u32 {
+        out.push_byte(auth.len().to_u8())
+        out.push_bytes(auth)
+    } else {
+        out.push_bytes(auth)
+        out.push_byte(0u8)
+    }
+    if (caps & CLIENT_CONNECT_WITH_DB) != 0u32 {
+        write_nul_str(mut out, config.database)
+    }
+    if (caps & CLIENT_PLUGIN_AUTH) != 0u32 {
+        write_nul_str(mut out, plugin)
+    }
+    out.into_vec()
+}
+
+priv fn parse_auth_salt(payload: [u8], pos: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    let at: u64 = pos
+    while at < payload.len() && out.len() < 20u64 && payload[at] != 0u8 {
+        out.push_byte(payload[at])
+        at += 1u64
+    }
+    out.into_vec()
+}
+
+priv fn run_auth_loop(
+    mut c: Client,
+    config: Config,
+    hs: HandshakeInfo,
+    move tls_roots: Option<tls.TrustStore>,
+    deadline_ns: u64,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let mut_plugin = hs.auth_plugin.clone()
+    let mut_salt = hs.salt.clone()
+    let caps = (CLIENT_LONG_PASSWORD | CLIENT_FOUND_ROWS | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41
+        | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION | CLIENT_MULTI_RESULTS | CLIENT_PLUGIN_AUTH
+        | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) & hs.capabilities
+    caps |= CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION
+    if config.database.len() > 0u64 { caps |= CLIENT_CONNECT_WITH_DB }
+    c.capabilities = caps
+
+    let wants_tls = !(config.tls is .Disable)
+    if wants_tls {
+        if (hs.capabilities & CLIENT_SSL) == 0u32 {
+            fail Error.Tls("server does not offer TLS")
+        }
+        caps |= CLIENT_SSL
+        c.capabilities = caps
+        // SSLRequest is the first 32 bytes of HandshakeResponse41.
+        let sslreq = std.bytes.Bytes.with_capacity(32u64)
+        sslreq.push_u32_le(caps)
+        let max_pkt: u64 = std.num.min<u64>(config.max_packet_bytes, 0xffff_ffffu64)
+        sslreq.push_u32_le(max_pkt.to_u32())
+        sslreq.push_byte(config.charset)
+        for _ in 0..23 { sslreq.push_byte(0u8) }
+        client_write_packet(mut c, sslreq.view_of(), deadline_ns)?
+        let sname: tls.ServerName = try { tls.ServerName.parse(config.host)? } catch {
+            err => fail Error.Tls(std.text.show(err))
+        }
+        let roots = match move tls_roots {
+            .Some(r) => r,
+            .None => fail Error.Tls("no TLS trust store was provided"),
+        }
+        if config.tls is .VerifyFull && roots.len() == 0u64 {
+            fail Error.Tls("TLS trust store is empty")
+        }
+        let res: Result<(), Error> = try {
+            transport_upgrade_tls(mut c.transport, move sname, move roots, deadline_ns)?
+            .Ok(())
+        } catch { err => .Err(err) }
+        if res is .Err(err) {
+            c.closed = true
+            fail err
+        }
+        c.using_tls = true
+    }
+
+    let initial_auth = auth_response_for(mut_plugin, config.password, mut_salt, c.using_tls)?
+    let resp = build_handshake_response(caps, config, initial_auth, mut_plugin)
+    client_write_packet(mut c, resp, deadline_ns)?
+    let mut_waiting_key: bool = mut_plugin == "sha256_password" && !c.using_tls && config.password.len() > 0u64
+
+    for _ in 0..12 {
+        let pkt = client_read_packet(mut c, deadline_ns)?
+        if pkt.len() == 0u64 { fail Error.Protocol(.InvalidPacket) }
+        let first = pkt[0]
+        if first == 0x00u8 {
+            let ok = parse_ok(pkt)?
+            client_apply_ok(mut c, ok)
+            c.connected = true
+            c.auth_plugin = mut_plugin
+            return
+        }
+        if first == 0xffu8 {
+            c.closed = true
+            parse_server_error(pkt)?
+        }
+        if first == 0xfeu8 && pkt.len() > 1u64 {
+            let pos: u64 = 1u64
+            let plugin = read_nul_str(pkt, mut pos)?
+            let salt = parse_auth_salt(pkt, pos)
+            mut_plugin = plugin
+            mut_salt = salt
+            let r = auth_response_for(mut_plugin, config.password, mut_salt, c.using_tls)?
+            client_write_packet(mut c, r, deadline_ns)?
+            mut_waiting_key = mut_plugin == "sha256_password" && !c.using_tls && config.password.len() > 0u64
+            continue
+        }
+        if first == 0x01u8 {
+            if pkt.len() < 2u64 { fail Error.Protocol(.InvalidPacket) }
+            if mut_waiting_key {
+                let pem = lossy_str(pkt[1..pkt.len()])
+                let mixed = xor_password_with_salt(config.password, mut_salt)
+                let cipher = rsa_encrypt_oaep(pem, mixed)?
+                client_write_packet(mut c, cipher, deadline_ns)?
+                mut_waiting_key = false
+                continue
+            }
+            if mut_plugin == "caching_sha2_password" {
+                let tag = pkt[1]
+                if tag == 0x03u8 {
+                    continue
+                }
+                if tag == 0x04u8 {
+                    if c.using_tls {
+                        let pbs: [u8] = config.password
+                        let out = std.bytes.Bytes.with_capacity(pbs.len() + 1u64)
+                        out.push_bytes(pbs)
+                        out.push_byte(0u8)
+                        client_write_packet(mut c, out.view_of(), deadline_ns)?
+                    } else {
+                        client_write_packet(mut c, [0x02u8], deadline_ns)?
+                        mut_waiting_key = true
+                    }
+                    continue
+                }
+                fail Error.Protocol(.UnexpectedPacket(0x01u8))
+            }
+            if mut_plugin == "sha256_password" {
+                // Key was requested during auth switch; payload is the PEM public key.
+                let pem = lossy_str(pkt[1..pkt.len()])
+                let mixed = xor_password_with_salt(config.password, mut_salt)
+                let cipher = rsa_encrypt_oaep(pem, mixed)?
+                client_write_packet(mut c, cipher, deadline_ns)?
+                continue
+            }
+            fail Error.Protocol(.UnexpectedPacket(0x01u8))
+        }
+        fail Error.Protocol(.UnexpectedPacket(first))
+    }
+    fail Error.Protocol(.InvalidHandshake)
+}
+
+priv fn finish_connect(
+    move c: Client,
+    config: Config,
+    move tls_roots: Option<tls.TrustStore>,
+    deadline_ns: u64,
+) -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let res: Result<(), Error> = try {
+        finish_handshake(mut c, config, move tls_roots, deadline_ns)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match move res {
+        .Ok(_) => c,
+        .Err(err) => {
+            c.close()
+            fail err
+        }
+    }
+}
+
+priv fn finish_handshake(
+    mut c: Client,
+    config: Config,
+    move tls_roots: Option<tls.TrustStore>,
+    deadline_ns: u64,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let hs: Result<HandshakeInfo, Error> = try {
+        let pkt = client_read_packet(mut c, deadline_ns)?
+        .Ok(parse_handshake(pkt)?)
+    } catch { err => .Err(err) }
+    let info = match move hs {
+        .Ok(v) => v,
+        .Err(err) => {
+            c.closed = true
+            fail err
+        }
+    }
+    c.server_version = info.server_version.clone()
+    c.connection_id = info.connection_id
+    let res: Result<(), Error> = try {
+        run_auth_loop(mut c, config, info, move tls_roots, deadline_ns)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    if res is .Err(err) {
+        c.closed = true
+        fail err
+    }
+    // Ensure the connection charset is utf8mb4 regardless of server defaults.
+    c.seq = 0u8
+    let set_names = std.bytes.Bytes.with_capacity(32u64)
+    set_names.push_byte(COM_QUERY)
+    set_names.push_str("SET NAMES utf8mb4")
+    client_write_packet(mut c, set_names.view_of(), deadline_ns)?
+    let pkt = client_read_packet(mut c, deadline_ns)?
+    if pkt.len() == 0u64 { fail Error.Protocol(.InvalidPacket) }
+    if pkt[0] == 0xffu8 { parse_server_error(pkt)? }
+    if pkt[0] != 0x00u8 { fail Error.Protocol(.UnexpectedPacket(pkt[0])) }
+    let ok = parse_ok(pkt)?
+    client_apply_ok(mut c, ok)
+}
+
+priv fn parse_server_name_for_tls(config: Config) -> Option<tls.ServerName> fails { Error } {
+    if config.tls is .Disable { return .None }
+    let name: tls.ServerName = try { tls.ServerName.parse(config.host)? } catch {
+        err => fail Error.Tls(std.text.show(err))
+    }
+    if config.tls is .VerifyFull && !(name is .Dns) {
+        fail Error.Config("tls=verify-full requires a DNS hostname, not an IP literal")
+    }
+    .Some(move name)
+}
+
+/// Connects to a MySQL server using `config` and the system TLS trust store.
+pub fn Client.connect(config: Config) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error }
+{
+    validate_config(config)?
+    let _name = parse_server_name_for_tls(config)?
+    let deadline_ns = compute_deadline_ns(config.connect_timeout_ms)
+    let tls_roots: Option<tls.TrustStore> = if config.tls is .Disable {
+        .None
+    } else {
+        let roots = tls.TrustStore.system() catch {
+            err => fail Error.Tls(std.text.show(err))
+        }
+        if config.tls is .VerifyFull && roots.len() == 0u64 {
+            fail Error.Tls("system trust store is empty")
+        }
+        .Some(move roots)
+    }
+    let tcp = dial_tcp_deadline(config.host, config.port, deadline_ns)?
+    let tr: Transport = .Plain(move tcp)
+    let client = make_client(move tr, config, false)
+    finish_connect(move client, config, move tls_roots, deadline_ns)?
+}
+
+/// Connects using an explicit TLS trust store.
+pub fn Client.connect_with_roots(config: Config, move roots: tls.TrustStore) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    validate_config(config)?
+    let _name = parse_server_name_for_tls(config)?
+    if !(config.tls is .Disable) && roots.len() == 0u64 {
+        fail Error.Tls("trust store is empty")
+    }
+    let deadline_ns = compute_deadline_ns(config.connect_timeout_ms)
+    let tcp = dial_tcp_deadline(config.host, config.port, deadline_ns)?
+    let tr: Transport = .Plain(move tcp)
+    let tls_roots: Option<tls.TrustStore> = if config.tls is .Disable { .None } else { .Some(move roots) }
+    let client = make_client(move tr, config, false)
+    finish_connect(move client, config, move tls_roots, deadline_ns)?
+}
+
+/// Parses a `mysql://` or `mariadb://` URI and connects.
+pub fn Client.connect_url(url: str) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error }
+{
+    let cfg = Config.from_url(url)?
+    Client.connect(cfg)?
+}
+
+/// Connects a pre-established plaintext socket descriptor (no TLS upgrade).
+pub fn Client.connect_with_fd(config: Config, move fd: std.os.Fd) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let val: Result<(), Error> = try { validate_config(config)?; .Ok(()) } catch { err => .Err(err) }
+    if val is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    if !(config.tls is .Disable) {
+        std.sys.Net.close_quiet(move fd)
+        fail Error.Config("connect_with_fd does not upgrade TLS; use connect")
+    }
+    let deadline_ns = compute_deadline_ns(config.connect_timeout_ms)
+    let tr: Transport = .Plain(TcpTransport.new(move fd))
+    let client = make_client(move tr, config, false)
+    finish_connect(move client, config, .None, deadline_ns)?
+}
+
+// ---- commands and results
+
+priv fn client_check_open(c: Client) fails { Error } {
+    if c.closed { fail Error.Closed }
+    if !c.connected { fail Error.Closed }
+}
+
+/// Executes `sql` via `COM_QUERY` and returns every result set and status counter.
+pub fn Client.query(mut c: Client, sql: str) -> QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    client_check_open(c)?
+    let sbs: [u8] = sql
+    let tx = std.bytes.Bytes.with_capacity(sbs.len() + 1u64)
+    tx.push_byte(COM_QUERY)
+    tx.push_bytes(sbs)
+    c.seq = 0u8
+    let wd = compute_deadline_ns(c.write_timeout_ms)
+    let write_res: Result<(), Error> = try {
+        client_write_packet(mut c, tx.view_of(), wd)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    if write_res is .Err(err) { fail err }
+    let rd = compute_deadline_ns(c.read_timeout_ms)
+    client_read_query_response(mut c, rd)?
+}
+
+priv fn client_read_query_response(mut c: Client, deadline_ns: u64) -> QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let sets: Vec<ResultSet> = []
+    let affected: u64 = 0u64
+    let insert_id: u64 = 0u64
+    let warnings: u16 = 0u16
+    let status: u16 = c.server_status
+    let mut_more = true
+    while mut_more {
+        mut_more = false
+        let pkt = client_read_packet(mut c, deadline_ns)?
+        if pkt.len() == 0u64 { fail Error.Protocol(.InvalidPacket) }
+        let first = pkt[0]
+        if first == 0x00u8 {
+            let ok = parse_ok(pkt)?
+            affected = ok.affected_rows
+            insert_id = ok.last_insert_id
+            warnings = ok.warnings
+            status = ok.status
+            client_apply_ok(mut c, ok)
+            if (ok.status & SERVER_MORE_RESULTS_EXISTS) != 0u16 { mut_more = true }
+            continue
+        }
+        if first == 0xffu8 {
+            let err = parse_error(pkt)?
+            c.warnings = 0u16
+            fail Error.Server(err)
+        }
+        if first == 0xfbu8 {
+            // LOCAL INFILE: refuse by sending an empty payload; server then answers ERR/OK.
+            client_write_packet(mut c, [], deadline_ns)?
+            mut_more = true
+            continue
+        }
+        let ppos: u64 = 0u64
+        let col_count = read_lenenc_int(pkt, mut ppos)?
+        if col_count > 4096u64 { fail Error.Protocol(.InvalidPacket) }
+        let cols: Vec<Column> = Vec.with_capacity(col_count)
+        for _ in 0..col_count {
+            let cp = client_read_packet(mut c, deadline_ns)?
+            cols.push(parse_column_definition(cp)?)
+        }
+        // Classic EOF packet after column definitions (we do not negotiate DEPRECATE_EOF).
+        let eof1 = client_read_packet(mut c, deadline_ns)?
+        if eof1.len() == 0u64 { fail Error.Protocol(.InvalidPacket) }
+        if eof1[0] == 0xffu8 {
+            fail Error.Server(parse_error(eof1)?)
+        }
+        if eof1[0] != 0xfeu8 { fail Error.Protocol(.UnexpectedPacket(eof1[0])) }
+        let e1 = parse_eof(eof1)?
+        status = e1.status
+        warnings = e1.warnings
+        let rows: Vec<Row> = []
+        while true {
+            let rp = client_read_packet(mut c, deadline_ns)?
+            if rp.len() == 0u64 { fail Error.Protocol(.InvalidPacket) }
+            let rf = rp[0]
+            if rf == 0xffu8 {
+                fail Error.Server(parse_error(rp)?)
+            }
+            if rf == 0xfeu8 && rp.len() < 9u64 {
+                let eof2 = parse_eof(rp)?
+                status = eof2.status
+                warnings = eof2.warnings
+                break
+            }
+            rows.push(parse_row(cols.view_of(), rp)?)
+        }
+        sets.push(ResultSet { columns: cols, rows })
+        c.server_status = status
+        c.warnings = warnings
+        if (status & SERVER_MORE_RESULTS_EXISTS) != 0u16 { mut_more = true }
+    }
+    QueryResult { sets, affected_rows: affected, last_insert_id: insert_id, warnings, status }
+}
+
+/// Executes a statement and returns the number of affected rows.
+pub fn Client.exec(mut c: Client, sql: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let res = c.query(sql)?
+    res.affected_rows
+}
+
+/// Sends `COM_PING`.
+pub fn Client.ping(mut c: Client) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_check_open(c)?
+    c.seq = 0u8
+    let wd = compute_deadline_ns(c.write_timeout_ms)
+    client_write_packet(mut c, [COM_PING], wd)?
+    let rd = compute_deadline_ns(c.read_timeout_ms)
+    let pkt = client_read_packet(mut c, rd)?
+    if pkt.len() == 0u64 { fail Error.Protocol(.InvalidPacket) }
+    if pkt[0] == 0xffu8 { fail Error.Server(parse_error(pkt)?) }
+    if pkt[0] != 0x00u8 { fail Error.Protocol(.UnexpectedPacket(pkt[0])) }
+    let ok = parse_ok(pkt)?
+    client_apply_ok(mut c, ok)
+}
+
+/// Changes the default database with `COM_INIT_DB`.
+pub fn Client.select_db(mut c: Client, database: str) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_check_open(c)?
+    let dbs: [u8] = database
+    let tx = std.bytes.Bytes.with_capacity(dbs.len() + 1u64)
+    tx.push_byte(COM_INIT_DB)
+    tx.push_bytes(dbs)
+    c.seq = 0u8
+    let wd = compute_deadline_ns(c.write_timeout_ms)
+    client_write_packet(mut c, tx.view_of(), wd)?
+    let rd = compute_deadline_ns(c.read_timeout_ms)
+    let pkt = client_read_packet(mut c, rd)?
+    if pkt.len() == 0u64 { fail Error.Protocol(.InvalidPacket) }
+    if pkt[0] == 0xffu8 { fail Error.Server(parse_error(pkt)?) }
+    if pkt[0] != 0x00u8 { fail Error.Protocol(.UnexpectedPacket(pkt[0])) }
+    let ok = parse_ok(pkt)?
+    client_apply_ok(mut c, ok)
+}
+
+/// Starts a transaction.
+pub fn Client.begin(mut c: Client) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let _ = c.exec("START TRANSACTION")?
+}
+
+/// Commits the current transaction.
+pub fn Client.commit(mut c: Client) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let _ = c.exec("COMMIT")?
+}
+
+/// Rolls back the current transaction.
+pub fn Client.rollback(mut c: Client) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let _ = c.exec("ROLLBACK")?
+}
+
+// ---- client-side parameter binding
+
+pub fn write_param_literal(mut out: str, move param: Param) fails { Error } {
+    match move param {
+        .Null => out.push("NULL"),
+        .Int(n) => std.text.push_i64(mut out, n),
+        .Uint(n) => std.text.push_u64(mut out, n),
+        .Float(f) => {
+            if f != f || f == 1.0f64 / 0.0f64 || f == -1.0f64 / 0.0f64 {
+                fail Error.Config("cannot bind NaN or Infinity as a SQL value")
+            }
+            std.text.push_f64_shortest(mut out, f)
+        }
+        .Bool(b) => out.push(if b { "1" } else { "0" }),
+        .Text(s) => {
+            let bs: [u8] = s
+            if bs.len() == 0u64 {
+                out.push("_utf8mb4 ''")
+            } else {
+                out.push("_utf8mb4 0x")
+                std.enc.push_hex(mut out, bs, bs.len())
+            }
+        }
+        .Bytes(bs) => {
+            let raw: [u8] = bs
+            if raw.len() == 0u64 {
+                out.push("_binary ''")
+            } else {
+                out.push("0x")
+                std.enc.push_hex(mut out, raw, raw.len())
+            }
+        }
+    }
+}
+
+priv fn is_digit_byte(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_space_byte(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// Replaces `?` placeholders outside strings and comments with safely formatted literals.
+pub fn bind_sql(sql: str, params: [Param], backslash_escapes: bool) -> str fails { Error } {
+    let bs: [u8] = sql
+    let out = std.bytes.Bytes.with_capacity(bs.len() + 16u64)
+    let i: u64 = 0u64
+    let used: u64 = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b == '\'' || b == '"' || b == '`' {
+            let q = b
+            out.push_byte(b)
+            i += 1u64
+            while i < bs.len() {
+                let c = bs[i]
+                out.push_byte(c)
+                i += 1u64
+                if c == '\\' && backslash_escapes && q != '`' && i < bs.len() {
+                    out.push_byte(bs[i])
+                    i += 1u64
+                    continue
+                }
+                if c == q {
+                    if i < bs.len() && bs[i] == q {
+                        out.push_byte(q)
+                        i += 1u64
+                        continue
+                    }
+                    break
+                }
+            }
+            continue
+        }
+        if b == '#' {
+            while i < bs.len() {
+                let c = bs[i]
+                out.push_byte(c)
+                i += 1u64
+                if c == '\n' { break }
+            }
+            continue
+        }
+        if b == '-' && i + 1u64 < bs.len() && bs[i + 1u64] == '-' && (i + 2u64 == bs.len() || is_space_byte(bs[i + 2u64])) {
+            while i < bs.len() {
+                let c = bs[i]
+                out.push_byte(c)
+                i += 1u64
+                if c == '\n' { break }
+            }
+            continue
+        }
+        if b == '/' && i + 1u64 < bs.len() && bs[i + 1u64] == '*' {
+            out.push_byte(b); out.push_byte(bs[i + 1u64]); i += 2u64
+            while i < bs.len() {
+                let c = bs[i]
+                out.push_byte(c)
+                i += 1u64
+                if c == '*' && i < bs.len() && bs[i] == '/' {
+                    out.push_byte('/')
+                    i += 1u64
+                    break
+                }
+            }
+            continue
+        }
+        if b == '?' {
+            if used >= params.len() { fail Error.Config("not enough SQL parameters") }
+            let lit: str = ""
+            write_param_literal(mut lit, params[used].clone())?
+            out.push_str(lit)
+            used += 1u64
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    if used != params.len() { fail Error.Config("too many SQL parameters: got ${params.len()}, used ${used}") }
+    let raw = out.view_of()
+    try { std.bytes.to_str(raw)? } catch {
+        std.Malformed { .. } => fail Error.Protocol(.InvalidUtf8),
+    }
+}
+
+/// Binds `?` placeholders in `sql` using standard backslash escape rules.
+pub fn bind(sql: str, params: [Param]) -> str fails { Error } {
+    bind_sql(sql, params, true)?
+}
+
+/// Executes a parameterized statement (client-side literal binding, not server prepared statements).
+pub fn Client.query_params(mut c: Client, sql: str, params: [Param]) -> QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let no_slashes = (c.server_status & SERVER_STATUS_NO_BACKSLASH_ESCAPES) != 0u16
+    let bound = bind_sql(sql, params, !no_slashes)?
+    c.query(bound)?
+}
+
+/// Executes a parameterized statement and returns the affected row count.
+pub fn Client.exec_params(mut c: Client, sql: str, params: [Param]) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let res = c.query_params(sql, params)?
+    res.affected_rows
+}

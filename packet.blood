@@ -1,0 +1,168 @@
+/// MySQL packet framing, length-encoded integers, and bounded byte-reader helpers.
+namespace mysql
+
+/// Largest payload fragment the 3-byte MySQL packet length can carry.
+pub const MAX_FRAGMENT: u64 = 0x00ff_ffffu64
+
+/// Maximum accepted packet payload (also used as the protocol maximum).
+pub const MAX_PACKET: u64 = 1_073_741_824u64
+
+/// SQL NULL marker inside a text-protocol result row.
+pub const NULL_COLUMN: u8 = 0xfbu8
+
+/// Writes a MySQL length-encoded integer.
+pub fn write_lenenc_int(mut out: std.bytes.Bytes, n: u64) {
+    if n < 251u64 {
+        out.push_byte(n.to_u8())
+    } else if n < 65_536u64 {
+        out.push_byte(0xfcu8)
+        out.push_u16_le(n.to_u16())
+    } else if n < 16_777_216u64 {
+        out.push_byte(0xfdu8)
+        out.push_u24_le(n.to_u32())
+    } else {
+        out.push_byte(0xfeu8)
+        out.push_u64_le(n)
+    }
+}
+
+/// Writes a length-encoded byte string.
+pub fn write_lenenc_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    write_lenenc_int(mut out, data.len())
+    out.push_bytes(data)
+}
+
+/// Writes a length-encoded UTF-8 string.
+pub fn write_lenenc_str(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    write_lenenc_bytes(mut out, bs)
+}
+
+/// Writes a NUL-terminated UTF-8 string.
+pub fn write_nul_str(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    out.push_bytes(bs)
+    out.push_byte(0u8)
+}
+
+/// Copies slice bytes into an owned `Vec<u8>`.
+pub fn copy_bytes(bs: [u8]) -> Vec<u8> {
+    if bs.len() == 0 { return [] }
+    let b = std.bytes.Bytes.with_capacity(bs.len())
+    b.push_bytes(bs)
+    b.into_vec()
+}
+
+/// Reads one byte.
+pub fn read_u8(bs: [u8], mut pos: u64) -> u8 fails { Error } {
+    if pos >= bs.len() { fail Error.Protocol(.UnexpectedEof) }
+    let v = bs[pos]
+    pos += 1u64
+    v
+}
+
+/// Reads a little-endian 16-bit integer.
+pub fn read_u16_le(bs: [u8], mut pos: u64) -> u16 fails { Error } {
+    if pos + 2u64 > bs.len() { fail Error.Protocol(.UnexpectedEof) }
+    let v = bs[pos].to_u16() | (bs[pos + 1u64].to_u16() << 8u16)
+    pos += 2u64
+    v
+}
+
+/// Reads a little-endian 24-bit integer.
+pub fn read_u24_le(bs: [u8], mut pos: u64) -> u32 fails { Error } {
+    if pos + 3u64 > bs.len() { fail Error.Protocol(.UnexpectedEof) }
+    let v = bs[pos].to_u32() | (bs[pos + 1u64].to_u32() << 8u32) | (bs[pos + 2u64].to_u32() << 16u32)
+    pos += 3u64
+    v
+}
+
+/// Reads a little-endian 32-bit integer.
+pub fn read_u32_le(bs: [u8], mut pos: u64) -> u32 fails { Error } {
+    if pos + 4u64 > bs.len() { fail Error.Protocol(.UnexpectedEof) }
+    let v = bs[pos].to_u32() | (bs[pos + 1u64].to_u32() << 8u32)
+        | (bs[pos + 2u64].to_u32() << 16u32) | (bs[pos + 3u64].to_u32() << 24u32)
+    pos += 4u64
+    v
+}
+
+/// Reads a little-endian 64-bit integer.
+pub fn read_u64_le(bs: [u8], mut pos: u64) -> u64 fails { Error } {
+    let lo = read_u32_le(bs, mut pos)?.to_u64()
+    let hi = read_u32_le(bs, mut pos)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+/// Skips `n` bytes.
+pub fn skip_bytes(bs: [u8], mut pos: u64, n: u64) -> () fails { Error } {
+    if n > bs.len() || pos > bs.len() - n { fail Error.Protocol(.UnexpectedEof) }
+    pos += n
+}
+
+/// Reads a MySQL length-encoded integer. `0xfb` is not valid for this helper.
+pub fn read_lenenc_int(bs: [u8], mut pos: u64) -> u64 fails { Error } {
+    let first = read_u8(bs, mut pos)?
+    if first < 0xfbu8 { return first.to_u64() }
+    if first == 0xfcu8 { return read_u16_le(bs, mut pos)?.to_u64() }
+    if first == 0xfdu8 { return read_u24_le(bs, mut pos)?.to_u64() }
+    if first == 0xfeu8 { return read_u64_le(bs, mut pos)? }
+    fail Error.Protocol(.InvalidLengthEncoded)
+}
+
+/// Reads a length-encoded byte string. Returns `.None` for SQL NULL (`0xfb`).
+pub fn read_lenenc_bytes(bs: [u8], mut pos: u64) -> Option<Vec<u8>> fails { Error } {
+    let first = read_u8(bs, mut pos)?
+    if first == NULL_COLUMN { return .None }
+    let n: u64 = if first < 0xfbu8 {
+        first.to_u64()
+    } else if first == 0xfcu8 {
+        read_u16_le(bs, mut pos)?.to_u64()
+    } else if first == 0xfdu8 {
+        read_u24_le(bs, mut pos)?.to_u64()
+    } else if first == 0xfeu8 {
+        read_u64_le(bs, mut pos)?
+    } else {
+        fail Error.Protocol(.InvalidLengthEncoded)
+    }
+    if n > bs.len() || pos > bs.len() - n { fail Error.Protocol(.UnexpectedEof) }
+    let out = copy_bytes(bs[pos..(pos + n)])
+    pos += n
+    .Some(out)
+}
+
+/// Reads a length-encoded string as UTF-8. Returns `.None` for SQL NULL.
+pub fn read_lenenc_str(bs: [u8], mut pos: u64) -> Option<str> fails { Error } {
+    match read_lenenc_bytes(bs, mut pos)? {
+        .None => .None,
+        .Some(raw) => {
+            let s: str = try { std.bytes.to_str(raw)? } catch {
+                std.Malformed => fail Error.Protocol(.InvalidUtf8)
+            }
+            .Some(s)
+        }
+    }
+}
+
+/// Reads a NUL-terminated byte span and advances past the NUL.
+pub fn read_nul_bytes(bs: [u8], mut pos: u64) -> Vec<u8> fails { Error } {
+    let start = pos
+    while pos < bs.len() && bs[pos] != 0u8 { pos += 1u64 }
+    if pos >= bs.len() { fail Error.Protocol(.UnexpectedEof) }
+    let out = copy_bytes(bs[start..pos])
+    pos += 1u64
+    out
+}
+
+/// Reads a NUL-terminated UTF-8 string and advances past the NUL.
+pub fn read_nul_str(bs: [u8], mut pos: u64) -> str fails { Error } {
+    let raw = read_nul_bytes(bs, mut pos)?
+    try { std.bytes.to_str(raw)? } catch {
+        std.Malformed => fail Error.Protocol(.InvalidUtf8)
+    }
+}
+
+/// Reads all remaining bytes.
+pub fn read_rest(bs: [u8], pos: u64) -> Vec<u8> {
+    if pos >= bs.len() { return [] }
+    copy_bytes(bs[pos..bs.len()])
+}

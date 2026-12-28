@@ -1,0 +1,60 @@
+namespace mysql
+
+priv fn col(name: str, ty: u8, flags: u16, charset: u16) -> Column {
+    Column { catalog: "def", schema: "s", table: "t", org_table: "t", name: name.clone(), org_name: name.clone(), charset, column_length: 64u32, column_type: ty, flags, decimals: 0u8 }
+}
+
+test "value conversion covers numbers, text, binary and null" {
+    let c_i = col("i", TYPE_LONG, FLAG_UNSIGNED, 63u16)
+    let c_n = col("n", TYPE_LONGLONG, 0u16, 63u16)
+    let c_f = col("f", TYPE_DOUBLE, 0u16, 63u16)
+    let c_d = col("d", TYPE_NEWDECIMAL, 0u16, 63u16)
+    let c_t = col("t", TYPE_VAR_STRING, 0u16, 45u16)
+    let c_b = col("b", TYPE_BLOB, 0u16, 63u16)
+    assert value_from_cell(c_i, .Some(std.bytes.of_str("4294967295")))?.as_u64() == .Some(4294967295u64)
+    assert value_from_cell(c_n, .Some(std.bytes.of_str("-42")))?.as_i64() == .Some(-42i64)
+    assert value_from_cell(c_f, .Some(std.bytes.of_str("3.5")))?.as_f64() == .Some(3.5f64)
+    let dv = value_from_cell(c_d, .Some(std.bytes.of_str("12.30")))?
+    assert dv is .Decimal(_) && dv.as_str() == .Some("12.30")
+    let tv = value_from_cell(c_t, .Some(std.bytes.of_str("héllo")))?
+    assert tv is .Text(_) && tv.as_str() == .Some("héllo")
+    let bv = value_from_cell(c_b, .Some([0u8, 0xffu8]))?
+    assert bv is .Bytes(_)
+    assert value_from_cell(c_t, .None)? is .Null
+}
+
+test "parse_column_definition and parse_row decode a text result row" {
+    let make_col = std.bytes.Bytes.new()
+    write_lenenc_str(mut make_col, "def")
+    write_lenenc_str(mut make_col, "shop")
+    write_lenenc_str(mut make_col, "orders")
+    write_lenenc_str(mut make_col, "orders")
+    write_lenenc_str(mut make_col, "id")
+    write_lenenc_str(mut make_col, "id")
+    write_lenenc_int(mut make_col, 12u64)
+    make_col.push_u16_le(63u16)
+    make_col.push_u32_le(11u32)
+    make_col.push_byte(TYPE_LONG)
+    make_col.push_u16_le(FLAG_UNSIGNED)
+    make_col.push_byte(0u8)
+    make_col.push_u16_le(0u16)
+    let c = parse_column_definition(make_col.view_of())?
+    assert c.name == "id" && c.schema == "shop" && c.table == "orders"
+    assert c.column_type == TYPE_LONG && c.is_unsigned()
+    assert c.type_name() == "int unsigned"
+
+    let row = std.bytes.Bytes.new()
+    write_lenenc_str(mut row, "7")
+    write_lenenc_bytes(mut row, [1u8, 2u8, 3u8])
+    row.push_byte(NULL_COLUMN)
+    let cols: Vec<Column> = [c, col("data", TYPE_BLOB, 0u16, 63u16), col("empty", TYPE_VAR_STRING, 0u16, 45u16)]
+    let parsed = parse_row(cols.view_of(), row.view_of())?
+    assert parsed.len() == 3u64
+    assert parsed.values[0].as_u64() == .Some(7u64)
+    assert parsed.values[1] is .Bytes(_)
+    assert parsed.values[2] is .Null
+    let rs = ResultSet { columns: cols, rows: [parsed] }
+    assert rs.column_index("DATA") == .Some(1u64)
+    let .Some(cell0) = rs.cell(0u64, 0u64) else { assert false; return }
+    assert cell0.as_u64() == .Some(7u64)
+}

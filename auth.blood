@@ -1,0 +1,187 @@
+/// MySQL authentication scrambles and RSA-OAEP password encryption.
+namespace mysql
+
+/// MySQL's `mysql_native_password` scramble: SHA1(password) XOR SHA1(salt + SHA1(SHA1(password))).
+pub fn native_password_response(password: str, salt: [u8]) -> Vec<u8> {
+    let pbs: [u8] = password
+    let stage1: [u8; 20] = std.crypto.sha1(pbs)
+    let stage2: [u8; 20] = std.crypto.sha1(stage1)
+    let buf = std.bytes.Bytes.with_capacity(60)
+    let n = std.num.min<u64>(20u64, salt.len())
+    buf.push_bytes(salt[0..n])
+    buf.push_bytes(stage2)
+    let stage3: [u8; 20] = std.crypto.sha1(buf.view_of())
+    let out = std.bytes.Bytes.with_capacity(20)
+    for i in 0..20 {
+        out.push_byte(stage1[i] ^ stage3[i])
+    }
+    out.into_vec()
+}
+
+/// MySQL's `caching_sha2_password` scramble:
+/// SHA256(password) XOR SHA256(SHA256(SHA256(password)) + salt).
+pub fn caching_sha2_response(password: str, salt: [u8]) -> Vec<u8> {
+    let pbs: [u8] = password
+    let stage1: [u8; 32] = std.crypto.sha256(pbs)
+    let stage2: [u8; 32] = std.crypto.sha256(stage1)
+    let buf = std.bytes.Bytes.with_capacity(52)
+    let n = std.num.min<u64>(20u64, salt.len())
+    buf.push_bytes(salt[0..n])
+    buf.push_bytes(stage2)
+    let stage3: [u8; 32] = std.crypto.sha256(buf.view_of())
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..32 {
+        out.push_byte(stage1[i] ^ stage3[i])
+    }
+    out.into_vec()
+}
+
+/// XORs the NUL-terminated password cyclically with `salt`, as MySQL requires before RSA encryption.
+pub fn xor_password_with_salt(password: str, salt: [u8]) -> Vec<u8> {
+    let pbs: [u8] = password
+    let out = std.bytes.Bytes.with_capacity(pbs.len() + 1u64)
+    if salt.len() == 0 {
+        out.push_bytes(pbs)
+        out.push_byte(0u8)
+        return out.into_vec()
+    }
+    for i in 0..pbs.len() {
+        out.push_byte(pbs[i] ^ salt[i % salt.len()])
+    }
+    out.push_byte(0u8 ^ salt[pbs.len() % salt.len()])
+    out.into_vec()
+}
+
+priv fn der_read_tlv(der: [u8], mut pos: u64, want_tag: u8) -> (u64, u64) fails { Error } {
+    if pos >= der.len() { fail Error.Protocol(.InvalidHandshake) }
+    if der[pos] != want_tag { fail Error.Protocol(.InvalidHandshake) }
+    pos += 1u64
+    if pos >= der.len() { fail Error.Protocol(.InvalidHandshake) }
+    let first = der[pos]
+    pos += 1u64
+    let len: u64 = if first < 0x80u8 {
+        first.to_u64()
+    } else {
+        let count = (first & 0x7fu8).to_u64()
+        if count == 0u64 || count > 4u64 || pos + count > der.len() {
+            fail Error.Protocol(.InvalidHandshake)
+        }
+        let v: u64 = 0
+        for _ in 0..count {
+            v = (v << 8u64) | der[pos].to_u64()
+            pos += 1u64
+        }
+        v
+    }
+    if len > der.len() || pos > der.len() - len { fail Error.Protocol(.InvalidHandshake) }
+    (pos, len)
+}
+
+priv fn der_trim_integer(raw: [u8]) -> [u8] {
+    if raw.len() > 1u64 && raw[0] == 0u8 { return raw[1..raw.len()] }
+    raw
+}
+
+/// Extracts the RSA modulus and exponent bytes from a PEM `PUBLIC KEY` (SubjectPublicKeyInfo).
+pub fn parse_rsa_public_key_pem(pem: str) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    let lines = std.text.lines(pem)
+    let b64: str = ""
+    let inside = false
+    for line in lines {
+        let t = std.text.trim(line)
+        if std.text.starts_with(t, "-----BEGIN") {
+            if !std.text.contains(t, "PUBLIC KEY") { fail Error.Auth("unsupported public key PEM block") }
+            inside = true
+        } else if std.text.starts_with(t, "-----END") {
+            break
+        } else if inside {
+            b64.push(t)
+        }
+    }
+    if b64.len() == 0 { fail Error.Auth("empty public key PEM") }
+    let b64bs: [u8] = b64
+    let der: Vec<u8> = try { std.enc.base64_decode_vec(b64bs, .Standard)? } catch {
+        std.Malformed { .. } => fail Error.Auth("invalid base64 in public key PEM")
+    }
+    let dbs: [u8] = der
+    let spki_pos: u64 = 0
+    let (spki_body, spki_len) = der_read_tlv(dbs, mut spki_pos, 0x30u16.to_u8())?
+    // AlgorithmIdentifier SEQUENCE then BIT STRING.
+    let alg_pos: u64 = spki_body
+    let (alg_body, alg_len) = der_read_tlv(dbs, mut alg_pos, 0x30u16.to_u8())?
+    let bit_pos: u64 = alg_body + alg_len
+    let (bit_body, bit_len) = der_read_tlv(dbs, mut bit_pos, 0x03u8)?
+    if bit_len < 2u64 || dbs[bit_body] != 0u8 { fail Error.Auth("invalid RSA public key bit string") }
+    let seq_pos: u64 = bit_body + 1u64
+    let (seq_body, seq_len) = der_read_tlv(dbs, mut seq_pos, 0x30u8)?
+    let n_pos: u64 = seq_body
+    let (n_body, n_len) = der_read_tlv(dbs, mut n_pos, 0x02u8)?
+    let e_pos: u64 = n_body + n_len
+    let (e_body, e_len) = der_read_tlv(dbs, mut e_pos, 0x02u8)?
+    let n_raw = der_trim_integer(dbs[n_body..(n_body + n_len)])
+    let e_raw = der_trim_integer(dbs[e_body..(e_body + e_len)])
+    if !tls.rsa_key_ok(n_raw, e_raw) { fail Error.Auth("unsupported RSA public key from server") }
+    (copy_bytes(n_raw), copy_bytes(e_raw))
+}
+
+priv fn mgf1_sha1(seed: [u8], len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len + 20u64)
+    let counter: u32 = 0u32
+    while out.len() < len {
+        let c: [u8; 4] = [((counter >> 24u32) & 0xffu32).to_u8(), ((counter >> 16u32) & 0xffu32).to_u8(), ((counter >> 8u32) & 0xffu32).to_u8(), (counter & 0xffu32).to_u8()]
+        let buf = std.bytes.Bytes.with_capacity(seed.len() + 4u64)
+        buf.push_bytes(seed)
+        buf.push_bytes(c)
+        let h: [u8; 20] = std.crypto.sha1(buf.view_of())
+        out.push_bytes(h)
+        counter = counter.wrapping_add(1u32)
+    }
+    let all = out.into_vec()
+    all.slice(0u64, len)
+}
+
+/// Encrypts `message` with RSAES-OAEP (SHA-1 + MGF1-SHA1) using a random 20-byte seed.
+pub fn rsa_encrypt_oaep(pem: str, message: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(20u64)? } catch {
+        _ => fail Error.Auth("failed to generate RSA-OAEP seed")
+    }
+    let seed: [u8; 20] = [0u8; 20]
+    if raw.len() != 20u64 { fail Error.Auth("random source returned ${raw.len()} bytes") }
+    for i in 0..20 { seed[i] = raw[i] }
+    rsa_encrypt_oaep_with_seed(pem, message, seed)?
+}
+
+/// Deterministic helper used by tests and by [[rsa_encrypt_oaep]].
+pub fn rsa_encrypt_oaep_with_seed(pem: str, message: [u8], seed: [u8; 20]) -> Vec<u8> fails { Error } {
+    let (n, e) = parse_rsa_public_key_pem(pem)?
+    let k = n.len()
+    let hlen: u64 = 20u64
+    if message.len() > k - 2u64 * hlen - 2u64 {
+        fail Error.Auth("password is too long for the server's RSA key")
+    }
+    let lhash: [u8; 20] = std.crypto.sha1(b"")
+    let db = std.bytes.Bytes.with_capacity(k - hlen - 1u64)
+    db.push_bytes(lhash)
+    let ps_len = k - message.len() - 2u64 * hlen - 2u64
+    for _ in 0..ps_len { db.push_byte(0u8) }
+    db.push_byte(0x01u8)
+    db.push_bytes(message)
+    let db_mask = mgf1_sha1(seed, k - hlen - 1u64)
+    let masked_db = std.bytes.Bytes.with_capacity(k - hlen - 1u64)
+    let db_raw = db.view_of()
+    for i in 0..db_raw.len() { masked_db.push_byte(db_raw[i] ^ db_mask[i]) }
+    let seed_mask = mgf1_sha1(masked_db.view_of(), hlen)
+    let masked_seed = std.bytes.Bytes.with_capacity(hlen)
+    for i in 0..20 { masked_seed.push_byte(seed[i] ^ seed_mask[i]) }
+    let em = std.bytes.Bytes.with_capacity(k)
+    em.push_byte(0u8)
+    em.push_bytes(masked_seed.view_of())
+    em.push_bytes(masked_db.view_of())
+    let em_raw = em.view_of()
+    let nbs: [u8] = n
+    let ebs: [u8] = e
+    let ct = std.bytes.Bytes.with_capacity(k)
+    tls.rsa_modpow(em_raw, ebs, nbs, mut ct)
+    if ct.len() != k { fail Error.Auth("RSA encryption produced an unexpected length") }
+    ct.into_vec()
+}

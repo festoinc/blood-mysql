@@ -1,0 +1,42 @@
+namespace mysql
+
+test "bind_sql formats every parameter type safely" {
+    let sql = bind(
+        "SELECT ?, ?, ?, ?, ?, ?, ?",
+        [.Null, .Int(-5i64), .Uint(42u64), .Float(1.5f64), .Bool(true), .Text("a'b"), .Bytes([0u8, 255u8])],
+    )?
+    assert sql == "SELECT NULL, -5, 42, 1.5, 1, _utf8mb4 0x612762, 0x00ff"
+}
+
+test "bind_sql ignores question marks in strings, identifiers and comments" {
+    let sql = bind(
+        "SELECT '?', \"?\", `?`, 'it''s ?', -- ?\n/* ? */ # ?\n, ?",
+        [.Int(9i64)],
+    )?
+    assert sql == "SELECT '?', \"?\", `?`, 'it''s ?', -- ?\n/* ? */ # ?\n, 9"
+}
+
+test "bind_sql respects NO_BACKSLASH_ESCAPES mode" {
+    let with_slashes: Result<str, Error> = try { .Ok(bind_sql("SELECT 'a\\', ?", [.Int(1i64)], true)?) } catch { err => .Err(err) }
+    assert with_slashes is .Err(.Config(_))
+    let no_slashes = bind_sql("SELECT 'a\\', ?", [.Int(1i64)], false)?
+    assert no_slashes == "SELECT 'a\\', 1"
+}
+
+test "bind_sql rejects wrong parameter counts and non-finite floats" {
+    let too_few: Result<str, Error> = try { .Ok(bind("SELECT ?, ?", [.Int(1i64)])?) } catch { err => .Err(err) }
+    assert too_few is .Err(.Config(_))
+    let too_many: Result<str, Error> = try { .Ok(bind("SELECT ?", [.Int(1i64), .Int(2i64)])?) } catch { err => .Err(err) }
+    assert too_many is .Err(.Config(_))
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let bad: Result<str, Error> = try { .Ok(bind("SELECT ?", [.Float(nan)])?) } catch { err => .Err(err) }
+    assert bad is .Err(.Config(_))
+}
+
+test "bind_sql preserves non-ASCII SQL text" {
+    assert bind("SELECT '日本語', ?", [.Int(1i64)])? == "SELECT '日本語', 1"
+}
+
+test "empty text and bytes bind as valid empty literals" {
+    assert bind("SELECT ?, ?", [.Text(""), .Bytes([])])? == "SELECT _utf8mb4 '', _binary ''"
+}

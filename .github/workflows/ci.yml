@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: secret
+          MARIADB_DATABASE: shop
+          MARIADB_USER: reader
+          MARIADB_PASSWORD: labpass
+        ports:
+          - 13306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: shop
+          MYSQL_USER: reader
+          MYSQL_PASSWORD: labpass
+        ports:
+          - 13307:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h127.0.0.1 -uroot -prootpass --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check and lint
+        run: blood check && blood lint
+      - name: Unit tests and MariaDB integration
+        run: blood test
+        env:
+          MYSQL_TEST_PORT: "13306"
+          MYSQL_TEST_USER: reader
+          MYSQL_TEST_PASSWORD: labpass
+          MYSQL_TEST_DATABASE: shop
+          MYSQL_TEST_PROC_PORT: "13306"
+          MYSQL_TEST_PROC_USER: reader
+          MYSQL_TEST_PROC_PASSWORD: labpass
+          MYSQL_TEST_PROC_DATABASE: shop
+      - name: MySQL 8 caching_sha2 integration
+        run: blood test -k integration
+        env:
+          MYSQL_TEST_PORT: "13307"
+          MYSQL_TEST_USER: reader
+          MYSQL_TEST_PASSWORD: labpass
+          MYSQL_TEST_DATABASE: shop

@@ -1,0 +1,340 @@
+/// Column metadata, typed values, rows and result sets.
+namespace mysql
+
+pub const TYPE_DECIMAL: u8 = 0u8
+pub const TYPE_TINY: u8 = 1u8
+pub const TYPE_SHORT: u8 = 2u8
+pub const TYPE_LONG: u8 = 3u8
+pub const TYPE_FLOAT: u8 = 4u8
+pub const TYPE_DOUBLE: u8 = 5u8
+pub const TYPE_NULL: u8 = 6u8
+pub const TYPE_TIMESTAMP: u8 = 7u8
+pub const TYPE_LONGLONG: u8 = 8u8
+pub const TYPE_INT24: u8 = 9u8
+pub const TYPE_DATE: u8 = 10u8
+pub const TYPE_TIME: u8 = 11u8
+pub const TYPE_DATETIME: u8 = 12u8
+pub const TYPE_YEAR: u8 = 13u8
+pub const TYPE_NEWDATE: u8 = 14u8
+pub const TYPE_VARCHAR: u8 = 15u8
+pub const TYPE_BIT: u8 = 16u8
+pub const TYPE_VECTOR: u8 = 242u8
+pub const TYPE_JSON: u8 = 245u8
+pub const TYPE_NEWDECIMAL: u8 = 246u8
+pub const TYPE_ENUM: u8 = 247u8
+pub const TYPE_SET: u8 = 248u8
+pub const TYPE_TINY_BLOB: u8 = 249u8
+pub const TYPE_MEDIUM_BLOB: u8 = 250u8
+pub const TYPE_LONG_BLOB: u8 = 251u8
+pub const TYPE_BLOB: u8 = 252u8
+pub const TYPE_VAR_STRING: u8 = 253u8
+pub const TYPE_STRING: u8 = 254u8
+pub const TYPE_GEOMETRY: u8 = 255u8
+
+/// Column flags (`Column.flags`).
+pub const FLAG_NOT_NULL: u16 = 1u16
+pub const FLAG_PRI_KEY: u16 = 2u16
+pub const FLAG_UNIQUE_KEY: u16 = 4u16
+pub const FLAG_MULTIPLE_KEY: u16 = 8u16
+pub const FLAG_BLOB: u16 = 16u16
+pub const FLAG_UNSIGNED: u16 = 32u16
+pub const FLAG_ZEROFILL: u16 = 64u16
+pub const FLAG_BINARY: u16 = 128u16
+pub const FLAG_ENUM: u16 = 256u16
+pub const FLAG_AUTO_INCREMENT: u16 = 512u16
+pub const FLAG_TIMESTAMP: u16 = 1024u16
+pub const FLAG_SET: u16 = 2048u16
+
+/// Column definition from a MySQL result set.
+@derive(Eq, Show)
+pub struct Column {
+    pub catalog: str,
+    pub schema: str,
+    pub table: str,
+    pub org_table: str,
+    pub name: str,
+    pub org_name: str,
+    pub charset: u16,
+    pub column_length: u32,
+    pub column_type: u8,
+    pub flags: u16,
+    pub decimals: u8,
+}
+
+pub fn Column.is_unsigned(c: Column) -> bool { (c.flags & FLAG_UNSIGNED) != 0u16 }
+pub fn Column.is_binary(c: Column) -> bool { c.charset == 63u16 }
+pub fn Column.is_not_null(c: Column) -> bool { (c.flags & FLAG_NOT_NULL) != 0u16 }
+pub fn Column.is_primary_key(c: Column) -> bool { (c.flags & FLAG_PRI_KEY) != 0u16 }
+
+/// Human-readable MySQL type name for `c`.
+pub fn Column.type_name(c: Column) -> str {
+    match c.column_type {
+        TYPE_DECIMAL | TYPE_NEWDECIMAL => if c.is_unsigned() { "decimal unsigned" } else { "decimal" },
+        TYPE_TINY => "tinyint",
+        TYPE_SHORT => if c.is_unsigned() { "smallint unsigned" } else { "smallint" },
+        TYPE_LONG => if c.is_unsigned() { "int unsigned" } else { "int" },
+        TYPE_FLOAT => "float",
+        TYPE_DOUBLE => "double",
+        TYPE_NULL => "null",
+        TYPE_TIMESTAMP => "timestamp",
+        TYPE_LONGLONG => if c.is_unsigned() { "bigint unsigned" } else { "bigint" },
+        TYPE_INT24 => if c.is_unsigned() { "mediumint unsigned" } else { "mediumint" },
+        TYPE_DATE | TYPE_NEWDATE => "date",
+        TYPE_TIME => "time",
+        TYPE_DATETIME => "datetime",
+        TYPE_YEAR => "year",
+        TYPE_VARCHAR | TYPE_VAR_STRING => if c.is_binary() { "varbinary" } else { "varchar" },
+        TYPE_BIT => "bit",
+        TYPE_VECTOR => "vector",
+        TYPE_JSON => "json",
+        TYPE_ENUM | TYPE_SET => if c.is_binary() { "binary" } else { "enum" },
+        TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB | TYPE_BLOB => if c.is_binary() { "blob" } else { "text" },
+        TYPE_STRING => if c.is_binary() { "binary" } else { "char" },
+        TYPE_GEOMETRY => "geometry",
+        _ => "unknown",
+    }
+}
+
+/// A value decoded from the MySQL text protocol according to its column type.
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Decimal(str),
+    Text(str),
+    Bytes(Vec<u8>),
+}
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+/// Returns an `i64` view of numeric or numeric-text values.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Uint(n) => if n <= std.i64.MAX.to_u64() { .Some(n.to_i64()) } else { .None },
+        .Float(f) => .Some(f.to_i64()),
+        .Decimal(s) | .Text(s) => {
+            let r: Option<i64> = try { .Some(std.num.parse_i64(s)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            r
+        },
+        _ => .None,
+    }
+}
+
+/// Returns a `u64` view of non-negative numeric or numeric-text values.
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v {
+        .Uint(n) => .Some(n),
+        .Int(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None },
+        .Float(f) => if f >= 0.0f64 { .Some(f.to_u64()) } else { .None },
+        .Decimal(s) | .Text(s) => {
+            let r: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            r
+        },
+        _ => .None,
+    }
+}
+
+/// Returns an `f64` view of numeric or numeric-text values.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Float(f) => .Some(f),
+        .Int(n) => .Some(n.to_f64()),
+        .Uint(n) => .Some(n.to_f64()),
+        .Decimal(s) | .Text(s) => {
+            let r: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch {
+                std.Malformed { .. } => .None,
+            }
+            r
+        },
+        _ => .None,
+    }
+}
+
+/// Returns `true` for non-zero numbers and `"1"` / `"true"` text.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Int(n) => .Some(n != 0i64),
+        .Uint(n) => .Some(n != 0u64),
+        .Float(f) => .Some(f != 0.0f64),
+        .Text(s) | .Decimal(s) => {
+            if s == "1" || std.text.eq_ignore_ascii_case(s, "true") { .Some(true) }
+            else if s == "0" || std.text.eq_ignore_ascii_case(s, "false") { .Some(false) }
+            else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// Returns an owned string for text, decimal and numeric values.
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Text(s) | .Decimal(s) => .Some(s.clone()),
+        .Int(n) => .Some(std.text.show(n)),
+        .Uint(n) => .Some(std.text.show(n)),
+        .Float(f) => {
+            let s: str = ""
+            std.text.push_f64_shortest(mut s, f)
+            .Some(s)
+        }
+        _ => .None,
+    }
+}
+
+/// Returns owned bytes for `Bytes` or `Text` values.
+pub fn Value.as_bytes(v: Value) -> Option<Vec<u8>> {
+    match v {
+        .Bytes(b) => .Some(b.clone()),
+        .Text(s) | .Decimal(s) => .Some(std.bytes.of_str(s)),
+        _ => .None,
+    }
+}
+
+/// One result row.
+@derive(Eq, Show)
+pub struct Row {
+    pub values: Vec<Value>,
+}
+
+pub fn Row.len(r: Row) -> u64 { r.values.len() }
+
+/// Returns a cloned value at column `i`, or `None` when out of range.
+pub fn Row.get(r: Row, i: u64) -> Option<Value> {
+    if i >= r.values.len() { return .None }
+    .Some(r.values[i].clone())
+}
+
+/// One result set: column metadata followed by rows.
+@derive(Eq, Show)
+pub struct ResultSet {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Row>,
+}
+
+pub fn ResultSet.column_index(rs: ResultSet, name: str) -> Option<u64> {
+    for i in 0..rs.columns.len() {
+        if std.text.eq_ignore_ascii_case(rs.columns[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+/// Returns the value at `(row, column)` or `None` when either index is out of range.
+pub fn ResultSet.cell(rs: ResultSet, row: u64, column: u64) -> Option<Value> {
+    if row >= rs.rows.len() || column >= rs.columns.len() { return .None }
+    .Some(rs.rows[row].values[column].clone())
+}
+
+/// Full answer to one `COM_QUERY`: one or more result sets plus status counters.
+@derive(Eq, Show)
+pub struct QueryResult {
+    pub sets: Vec<ResultSet>,
+    pub affected_rows: u64,
+    pub last_insert_id: u64,
+    pub warnings: u16,
+    pub status: u16,
+}
+
+pub fn QueryResult.has_rows(r: QueryResult) -> bool { r.sets.len() > 0 }
+
+/// Parses a column-definition packet.
+pub fn parse_column_definition(payload: [u8]) -> Column fails { Error } {
+    let pos: u64 = 0
+    let catalog = read_lenenc_bytes(payload, mut pos)? ?? fail Error.Protocol(.InvalidColumnDefinition)
+    let schema = read_lenenc_bytes(payload, mut pos)? ?? fail Error.Protocol(.InvalidColumnDefinition)
+    let table = read_lenenc_bytes(payload, mut pos)? ?? fail Error.Protocol(.InvalidColumnDefinition)
+    let org_table = read_lenenc_bytes(payload, mut pos)? ?? fail Error.Protocol(.InvalidColumnDefinition)
+    let name = read_lenenc_bytes(payload, mut pos)? ?? fail Error.Protocol(.InvalidColumnDefinition)
+    let org_name = read_lenenc_bytes(payload, mut pos)? ?? fail Error.Protocol(.InvalidColumnDefinition)
+    let fixed_len = read_lenenc_int(payload, mut pos)?
+    if fixed_len < 12u64 { fail Error.Protocol(.InvalidColumnDefinition) }
+    let charset = read_u16_le(payload, mut pos)?
+    let column_length = read_u32_le(payload, mut pos)?
+    let column_type = read_u8(payload, mut pos)?
+    let flags = read_u16_le(payload, mut pos)?
+    let decimals = read_u8(payload, mut pos)?
+    // Two filler bytes and an optional default-value field follow.
+    let cn = try { std.bytes.to_str(catalog)? } catch { std.Malformed => fail Error.Protocol(.InvalidUtf8) }
+    let sn = try { std.bytes.to_str(schema)? } catch { std.Malformed => fail Error.Protocol(.InvalidUtf8) }
+    let tn = try { std.bytes.to_str(table)? } catch { std.Malformed => fail Error.Protocol(.InvalidUtf8) }
+    let otn = try { std.bytes.to_str(org_table)? } catch { std.Malformed => fail Error.Protocol(.InvalidUtf8) }
+    let nn = try { std.bytes.to_str(name)? } catch { std.Malformed => fail Error.Protocol(.InvalidUtf8) }
+    let onn = try { std.bytes.to_str(org_name)? } catch { std.Malformed => fail Error.Protocol(.InvalidUtf8) }
+    Column {
+        catalog: cn,
+        schema: sn,
+        table: tn,
+        org_table: otn,
+        name: nn,
+        org_name: onn,
+        charset,
+        column_length,
+        column_type,
+        flags,
+        decimals,
+    }
+}
+
+priv fn raw_to_str(raw: Vec<u8>) -> str fails { Error } {
+    let bs: [u8] = raw
+    try { std.bytes.to_str(bs)? } catch {
+        std.Malformed => fail Error.Protocol(.InvalidUtf8)
+    }
+}
+
+/// Converts one text-protocol cell into a typed [[Value]] using the column metadata.
+pub fn value_from_cell(col: Column, move cell: Option<Vec<u8>>) -> Value fails { Error } {
+    let .Some(raw) = cell else { return .Null }
+    if col.column_type == TYPE_NULL { return .Null }
+    let unsigned = col.is_unsigned()
+    match col.column_type {
+        TYPE_TINY | TYPE_SHORT | TYPE_LONG | TYPE_LONGLONG | TYPE_INT24 | TYPE_YEAR => {
+            if unsigned {
+                let txt = raw_to_str(raw)?
+                let n = std.num.parse_u64(txt) ?? return .Text(txt)
+                .Uint(n)
+            } else {
+                let n = try { std.num.parse_i64_bytes(raw)? } catch {
+                    std.Malformed { .. } => return .Text(raw_to_str(raw)?),
+                    std.Overflow { .. } => return .Text(raw_to_str(raw)?),
+                }
+                .Int(n)
+            }
+        },
+        TYPE_DECIMAL | TYPE_NEWDECIMAL => .Decimal(raw_to_str(raw)?),
+        TYPE_FLOAT | TYPE_DOUBLE => {
+            let f = std.num.parse_f64_bytes(raw) ?? return .Text(raw_to_str(raw)?)
+            .Float(f)
+        },
+        TYPE_BIT | TYPE_GEOMETRY | TYPE_VECTOR => .Bytes(raw),
+        TYPE_DATE | TYPE_TIME | TYPE_DATETIME | TYPE_TIMESTAMP | TYPE_NEWDATE => .Text(raw_to_str(raw)?),
+        TYPE_JSON => .Text(raw_to_str(raw)?),
+        TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB | TYPE_BLOB => {
+            if col.charset == 63u16 { .Bytes(raw) } else { .Text(raw_to_str(raw)?) }
+        },
+        TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_STRING | TYPE_ENUM | TYPE_SET => {
+            if col.charset == 63u16 { .Bytes(raw) } else { .Text(raw_to_str(raw)?) }
+        },
+        _ => {
+            if col.charset == 63u16 { .Bytes(raw) } else { .Text(raw_to_str(raw)?) }
+        },
+    }
+}
+
+/// Parses one text-protocol row packet against `columns`.
+pub fn parse_row(columns: [Column], payload: [u8]) -> Row fails { Error } {
+    let pos: u64 = 0
+    let values: Vec<Value> = Vec.with_capacity(columns.len())
+    for i in 0..columns.len() {
+        let cell = read_lenenc_bytes(payload, mut pos)?
+        values.push(value_from_cell(columns[i], cell)?)
+    }
+    Row { values }
+}

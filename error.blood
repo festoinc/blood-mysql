@@ -1,0 +1,68 @@
+/// Typed MySQL server, protocol, configuration and transport errors.
+namespace mysql
+
+/// Error packet returned by a MySQL server.
+@derive(Eq, Show)
+pub struct ServerError {
+    /// MySQL numeric error code (for example `1045`).
+    pub code: u16,
+    /// Five-character SQLSTATE when the server sent one, otherwise `""`.
+    pub sqlstate: str,
+    /// Human-readable error message.
+    pub message: str,
+}
+
+/// MySQL's `ER_ACCESS_DENIED_ERROR`.
+pub fn ServerError.is_access_denied(e: ServerError) -> bool { e.code == 1045u16 }
+/// MySQL's `ER_BAD_DB_ERROR` (unknown database).
+pub fn ServerError.is_unknown_database(e: ServerError) -> bool { e.code == 1049u16 }
+/// MySQL's `ER_NO_SUCH_TABLE`.
+pub fn ServerError.is_no_such_table(e: ServerError) -> bool { e.code == 1146u16 }
+/// MySQL's `ER_BAD_FIELD_ERROR`.
+pub fn ServerError.is_bad_field(e: ServerError) -> bool { e.code == 1054u16 }
+/// MySQL's `ER_DUP_ENTRY`.
+pub fn ServerError.is_duplicate_entry(e: ServerError) -> bool { e.code == 1062u16 }
+/// MySQL's `ER_LOCK_DEADLOCK`.
+pub fn ServerError.is_deadlock(e: ServerError) -> bool { e.code == 1213u16 }
+/// MySQL's `ER_LOCK_WAIT_TIMEOUT`.
+pub fn ServerError.is_lock_wait_timeout(e: ServerError) -> bool { e.code == 1205u16 }
+/// SQLSTATE `40001` (serialization failure) or MySQL deadlock code `1213`.
+pub fn ServerError.is_retryable(e: ServerError) -> bool { e.code == 1213u16 || e.sqlstate == "40001" }
+
+/// Wire-level protocol violation or framing error.
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    InvalidPacket,
+    PacketTooLarge,
+    UnexpectedPacket(u8),
+    UnexpectedEof,
+    InvalidLengthEncoded,
+    InvalidHandshake,
+    InvalidColumnDefinition,
+    InvalidResultRow,
+    InvalidUtf8,
+    SequenceMismatch,
+}
+
+/// Uniform error returned by the MySQL client and codecs.
+@derive(Eq, Show)
+pub enum Error {
+    Config(str),
+    Io(str),
+    Timeout(str),
+    Protocol(ProtocolError),
+    Server(ServerError),
+    Auth(str),
+    Tls(str),
+    Closed,
+    BufferLimit(str),
+    Unsupported(str),
+}
+
+/// Returns `true` when `e` is a server error (the connection remains usable after it).
+pub fn Error.is_server(e: Error) -> bool { e is .Server(_) }
+
+/// Returns `true` when `e` means the connection was closed or lost.
+pub fn Error.is_connection_lost(e: Error) -> bool {
+    e is .Closed || e is .Io(_) || e is .Timeout(_) || e is .Protocol(_) || e is .Tls(_)
+}

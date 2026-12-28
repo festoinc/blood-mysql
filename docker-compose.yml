@@ -1,0 +1,19 @@
+services:
+  mariadb:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: secret
+      MARIADB_DATABASE: shop
+      MARIADB_USER: reader
+      MARIADB_PASSWORD: labpass
+    ports:
+      - "13306:3306"
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: secret
+      MYSQL_DATABASE: shop
+      MYSQL_USER: reader
+      MYSQL_PASSWORD: labpass
+    ports:
+      - "13307:3306"

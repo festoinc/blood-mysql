@@ -1,0 +1,252 @@
+/// Connection configuration and `mysql://` URI parsing.
+namespace mysql
+
+/// TLS policy for a MySQL connection.
+///
+/// Blood's TLS stack implements TLS 1.3. `Require` and `VerifyFull` verify the server
+/// certificate against a `tls.TrustStore`; `VerifyFull` also requires a DNS hostname.
+@derive(Copy, Eq, Show)
+pub enum TlsMode {
+    Disable,
+    Require,
+    VerifyFull,
+}
+
+/// Parameters for connecting to a MySQL or MariaDB server.
+///
+/// `std.Show` always redacts `password` as `"<REDACTED>"`.
+pub struct Config {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 3306,
+    pub username: str = "root",
+    pub password: str = "",
+    pub database: str = "",
+    pub tls: TlsMode = .Disable,
+    pub connect_timeout_ms: u64 = 10_000,
+    pub read_timeout_ms: u64 = 0,
+    pub write_timeout_ms: u64 = 0,
+    /// Largest accepted server packet (default 64 MiB).
+    pub max_packet_bytes: u64 = 67_108_864,
+    /// Connection charset id sent in the handshake (default 45 = `utf8mb4_general_ci`).
+    pub charset: u8 = 45,
+}
+
+impl std.Show for Config {
+    fn show(x: Self, mut s: str) {
+        s.push("Config { host: \"")
+        s.push(x.host)
+        s.push("\", port: ")
+        s.push_u64(x.port.to_u64())
+        s.push(", username: \"")
+        s.push(x.username)
+        s.push("\", password: \"<REDACTED>\", database: \"")
+        s.push(x.database)
+        s.push("\", tls: ")
+        std.Show.show(x.tls, mut s)
+        s.push(", connect_timeout_ms: ")
+        s.push_u64(x.connect_timeout_ms)
+        s.push(", read_timeout_ms: ")
+        s.push_u64(x.read_timeout_ms)
+        s.push(", write_timeout_ms: ")
+        s.push_u64(x.write_timeout_ms)
+        s.push(", max_packet_bytes: ")
+        s.push_u64(x.max_packet_bytes)
+        s.push(", charset: ")
+        s.push_u64(x.charset.to_u64())
+        s.push(" }")
+    }
+}
+
+priv fn has_control(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+priv fn has_nul(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if bs[i] == 0u8 { return true }
+    }
+    false
+}
+
+/// Validates a [[Config]] before dialing or sending a handshake.
+pub fn validate_config(config: Config) fails { Error } {
+    if config.host.len() == 0 { fail Error.Config("missing host") }
+    if config.port == 0 { fail Error.Config("invalid port: 0") }
+    if has_control(config.host) || has_nul(config.host) {
+        fail Error.Config("host contains a control or NUL byte")
+    }
+    if has_control(config.username) || has_nul(config.username) {
+        fail Error.Config("username contains a control or NUL byte")
+    }
+    if has_control(config.database) || has_nul(config.database) {
+        fail Error.Config("database contains a control or NUL byte")
+    }
+    if has_nul(config.password) {
+        fail Error.Config("password contains a NUL byte")
+    }
+    if config.max_packet_bytes < 1024u64 {
+        fail Error.Config("max_packet_bytes must be at least 1024")
+    }
+    if config.max_packet_bytes > 1_073_741_824u64 {
+        fail Error.Config("max_packet_bytes must be at most 1 GiB")
+    }
+}
+
+priv fn decode_pct(raw: str, label: str) -> str fails { Error } {
+    let out: str = ""
+    try {
+        std.enc.push_percent_decode(mut out, raw)?
+    } catch {
+        std.Malformed { .. } => fail Error.Config("invalid percent escape in ${label}")
+    }
+    out
+}
+
+priv fn parse_u64_cfg(val: str, label: str) -> u64 fails { Error } {
+    if val.len() == 0 { fail Error.Config("empty ${label}") }
+    try { std.num.parse_u64(val)? } catch {
+        std.Malformed { .. } => fail Error.Config("invalid ${label}: ${val}"),
+        std.Overflow { .. } => fail Error.Config("${label} overflow: ${val}"),
+    }
+}
+
+priv fn parse_tls_mode(val: str) -> TlsMode fails { Error } {
+    let low = std.text.lower(val)
+    if low == "disable" || low == "disabled" || low == "off" || low == "false" || low == "0" {
+        return .Disable
+    }
+    if low == "require" || low == "required" || low == "prefer" || low == "on" || low == "true" || low == "1" {
+        return .Require
+    }
+    if low == "verify-full" || low == "verify_ca" || low == "verify-ca" || low == "verify_identity" || low == "verify-identity" {
+        return .VerifyFull
+    }
+    fail Error.Config("unsupported tls mode: ${val}")
+}
+
+/// Parses a `mysql://` or `mariadb://` URI into a validated [[Config]].
+///
+/// Syntax: `mysql://[user[:password]@]host[:port][/database][?params]`.
+/// Query parameters: `tls` (`disable`, `require`, `verify-full`), `ssl-mode`,
+/// `connect_timeout_ms`, `read_timeout_ms`, `write_timeout_ms`, `max_packet_bytes`,
+/// `charset` (1..255).
+pub fn Config.from_url(url: str) -> Config fails { Error } {
+    if url.len() == 0 { fail Error.Config("empty MySQL URL") }
+    let parsed: std.url.View = try { std.url.parse_view(url)? } catch {
+        std.Malformed { .. } => fail Error.Config("invalid MySQL URL")
+    }
+    let scheme_ok = std.text.eq_ignore_ascii_case(parsed.scheme, "mysql")
+        || std.text.eq_ignore_ascii_case(parsed.scheme, "mariadb")
+    if !scheme_ok {
+        fail Error.Config("unsupported URL scheme: ${std.text.lower(parsed.scheme)}")
+    }
+    if parsed.host.len() == 0 { fail Error.Config("missing host") }
+    let host: str = if std.text.byte(parsed.host, 0) == '[' {
+        let hlen = parsed.host.len()
+        if hlen < 3 || std.text.byte(parsed.host, hlen - 1) != ']' {
+            fail Error.Config("invalid IPv6 host")
+        }
+        let inner: view str = parsed.host[1..(hlen - 1)]
+        std.text.lower(inner)
+    } else {
+        decode_pct(std.text.lower(parsed.host), "host")?
+    }
+    let port: u16 = match parsed.port {
+        .Some(p) => {
+            if p == 0 { fail Error.Config("invalid port: 0") }
+            p
+        }
+        .None => 3306u16,
+    }
+    let username: str = "root"
+    let password: str = ""
+    if parsed.userinfo.len() > 0 {
+        let ui: [u8] = parsed.userinfo
+        let colon = std.bytes.find_byte(ui, 0, ui.len(), ':')
+        if colon >= ui.len() {
+            username = decode_pct(parsed.userinfo, "username")?
+        } else {
+            let raw_u: view str = parsed.userinfo[0..colon]
+            let raw_p: view str = parsed.userinfo[(colon + 1)..ui.len()]
+            username = if raw_u.len() > 0 { decode_pct(raw_u, "username")? } else { "" }
+            if raw_p.len() > 0 { password = decode_pct(raw_p, "password")? }
+        }
+    }
+    let database: str = ""
+    if parsed.path.len() > 0 && parsed.path != "/" {
+        let raw_db: view str = if std.text.byte(parsed.path, 0) == '/' {
+            parsed.path[1..parsed.path.len()]
+        } else {
+            parsed.path
+        }
+        if raw_db.len() > 0 {
+            if std.text.find_byte_in(raw_db, 0, raw_db.len(), '/') < raw_db.len() {
+                fail Error.Config("invalid database path: ${parsed.path}")
+            }
+            database = decode_pct(raw_db, "database")?
+        }
+    }
+    let tls_mode: TlsMode = .Disable
+    let connect_timeout_ms: u64 = 10_000
+    let read_timeout_ms: u64 = 0
+    let write_timeout_ms: u64 = 0
+    let max_packet_bytes: u64 = 67_108_864
+    let charset: u8 = 45u8
+    if parsed.query is .Some(qstr) {
+        let q: [u8] = qstr
+        let qlen = q.len()
+        let start: u64 = 0
+        while start < qlen {
+            let amp = std.bytes.find_byte(q, start, qlen, '&')
+            if amp > start {
+                let eq = std.bytes.find_byte(q, start, amp, '=')
+                let raw_k: view str = qstr[start..eq]
+                let raw_v: view str = if eq < amp { qstr[(eq + 1)..amp] } else { "" }
+                let k = decode_pct(raw_k, "query key")?
+                let v = decode_pct(raw_v, "query value")?
+                if k == "tls" {
+                    tls_mode = parse_tls_mode(v)?
+                } else if k == "ssl-mode" || k == "ssl_mode" {
+                    tls_mode = parse_tls_mode(v)?
+                } else if k == "connect_timeout_ms" {
+                    connect_timeout_ms = parse_u64_cfg(v, "connect_timeout_ms")?
+                } else if k == "read_timeout_ms" {
+                    read_timeout_ms = parse_u64_cfg(v, "read_timeout_ms")?
+                } else if k == "write_timeout_ms" {
+                    write_timeout_ms = parse_u64_cfg(v, "write_timeout_ms")?
+                } else if k == "max_packet_bytes" {
+                    max_packet_bytes = parse_u64_cfg(v, "max_packet_bytes")?
+                } else if k == "charset" {
+                    let c = parse_u64_cfg(v, "charset")?
+                    if c == 0u64 || c > 255u64 { fail Error.Config("charset must be between 1 and 255") }
+                    charset = c.to_u8()
+                } else {
+                    fail Error.Config("unsupported query parameter: ${k}")
+                }
+            }
+            if amp >= qlen { break }
+            start = amp + 1
+        }
+    }
+    let cfg = Config {
+        host,
+        port,
+        username,
+        password,
+        database,
+        tls: tls_mode,
+        connect_timeout_ms,
+        read_timeout_ms,
+        write_timeout_ms,
+        max_packet_bytes,
+        charset,
+    }
+    validate_config(cfg)?
+    cfg
+}
